@@ -269,29 +269,32 @@ pub async fn fetch_news_streaming(
         return Ok(Vec::new());
     }
 
-    // 各源并发抓取：futures 无序完成，谁先回来先推送
-    let mut handles = Vec::with_capacity(feeds.len());
+    // 各源并发抓取：通过 channel 按「实际完成顺序」收集，谁先回来先推送
+    let (tx, mut rx) = tokio::sync::mpsc::channel(feeds.len().max(1));
     for feed in feeds {
         let client = client.clone();
-        handles.push(tokio::spawn(async move {
-            match client.get(&feed).send().await {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let chunk = match client.get(&feed).send().await {
                 Ok(r) => match r.text().await {
                     Ok(body) => parse_feed(&body),
                     Err(_) => Vec::new(),
                 },
                 Err(_) => Vec::new(),
-            }
-        }));
+            };
+            let _ = tx.send(chunk).await;
+        });
     }
+    // 丢弃原始 sender：所有任务结束后 channel 关闭，recv 循环自然退出
+    drop(tx);
 
     let mut items: Vec<NewsItem> = Vec::new();
-    for h in handles {
-        let chunk = h.await.unwrap_or_default();
+    while let Some(chunk) = rx.recv().await {
         if chunk.is_empty() {
             continue;
         }
         items.extend(chunk);
-        // 每拿到一个源的结果立即推送给前端（按现有累积顺序）
+        // 每拿到一个源的结果立即推送累积快照，前端逐块渲染
         let snapshot = items.clone();
         let _ = app.emit("news-chunk", snapshot);
     }

@@ -84,7 +84,7 @@ function dayTitle(cell: {
       >
         <span class="d">{{ cell.day }}</span>
         <span v-if="settings.settings.showLunar" class="lu">
-          {{ cell.term || (cell.lunarText === '初一' ? cell.lunarText : cell.lunarText) }}
+          {{ cell.term || cell.lunarText }}
         </span>
         <span v-if="cell.isCurrentMonth && cell.isMakeupWorkday && !cell.isToday" class="dot work"></span>
         <span v-else-if="cell.isCurrentMonth && cell.isHoliday && !cell.isToday" class="dot off"></span>

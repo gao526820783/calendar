@@ -118,6 +118,8 @@ struct OmForecast {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 struct OmCurrent {
+    // API 返回的当前时刻本地墙上时间（timezone=Asia/Shanghai），用于定位逐时数据起点
+    time: String,
     temperature_2m: f64,
     relative_humidity_2m: f64,
     weather_code: i64,
@@ -200,16 +202,35 @@ pub async fn fetch_weather(
         .map_err(|e| e.to_string())?;
 
     // 取未来 24 小时（从当前小时开始）
-    // 注：API 以 timezone=Asia/Shanghai 返回本地时间字符串，chrono::Local 在
-    // 北京时间机器上与之同源，可直接字符串比较定位当前小时。
-    let now = chrono::Local::now().format("%Y-%m-%dT%H:00").to_string();
+    // API 以 timezone=Asia/Shanghai 返回不带时区后缀的本地墙上时间字符串，
+    // 因此用响应里的 current.time 定位起始小时，不再依赖运行机器的系统时区。
+    let now_hour = om
+        .current
+        .time
+        .get(..13)
+        .map(|s| format!("{}:00", s))
+        .unwrap_or_else(|| {
+            // 兜底：current.time 理论上总存在；缺失时按北京时间（UTC+8）估算
+            let beijing = chrono::FixedOffset::east_opt(8 * 3600).expect("valid UTC+8 offset");
+            chrono::Utc::now()
+                .with_timezone(&beijing)
+                .format("%Y-%m-%dT%H:00")
+                .to_string()
+        });
     let start = om
         .hourly
         .time
         .iter()
-        .position(|t| t.as_str() >= now.as_str())
+        .position(|t| t.as_str() >= now_hour.as_str())
         .unwrap_or(0);
-    let end = (start + 24).min(om.hourly.time.len());
+    // 三个数组按最小共同长度取界，避免任一数组偏短时索引越界 panic
+    let n = om
+        .hourly
+        .time
+        .len()
+        .min(om.hourly.temperature_2m.len())
+        .min(om.hourly.weather_code.len());
+    let end = (start + 24).min(n);
     let hourly = (start..end)
         .map(|i| HourlyItem {
             time: om.hourly.time[i].clone(),

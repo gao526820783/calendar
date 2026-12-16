@@ -125,7 +125,7 @@ pub struct WindowPos {
     pub y: i32,
 }
 
-fn window_pos_path(app: &tauri::AppHandle) -> PathBuf {
+fn window_pos_path<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> PathBuf {
     let dir = app
         .path()
         .app_config_dir()
@@ -134,14 +134,14 @@ fn window_pos_path(app: &tauri::AppHandle) -> PathBuf {
     dir.join("window_pos.json")
 }
 
-pub fn load_window_pos(app: &tauri::AppHandle) -> Option<WindowPos> {
+pub fn load_window_pos<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<WindowPos> {
     let path = window_pos_path(app);
     fs::read_to_string(&path)
         .ok()
         .and_then(|txt| serde_json::from_str::<WindowPos>(&txt).ok())
 }
 
-pub fn save_window_pos(app: &tauri::AppHandle, pos: WindowPos) {
+pub fn save_window_pos<R: tauri::Runtime>(app: &tauri::AppHandle<R>, pos: WindowPos) {
     let path = window_pos_path(app);
     if let Ok(json) = serde_json::to_string(&pos) {
         let _ = fs::write(path, json);

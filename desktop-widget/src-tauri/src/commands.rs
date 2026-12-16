@@ -52,17 +52,27 @@ pub fn add_time_reminder(
     state: State<'_, SettingsState>,
     time: String,
 ) -> Result<Vec<config::TimeReminder>, String> {
-    let t = time.trim().to_string();
-    // 简单 HH:MM 校验
-    let ok = {
-        let parts: Vec<&str> = t.split(':').collect();
-        parts.len() == 2
-            && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
-            && t.len() == 5
+    let raw = time.trim();
+    // HH:MM 格式 + 数值范围校验（00:00–23:59），并规范化为两位数
+    let parsed = {
+        let parts: Vec<&str> = raw.split(':').collect();
+        if parts.len() == 2
+            && parts.iter().all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_digit()))
+        {
+            let h: u32 = parts[0].parse().unwrap_or(24);
+            let m: u32 = parts[1].parse().unwrap_or(60);
+            if h < 24 && m < 60 {
+                Some(format!("{:02}:{:02}", h, m))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     };
-    if !ok {
-        return Err("时间格式应为 HH:MM".into());
-    }
+    let Some(t) = parsed else {
+        return Err("时间格式应为 HH:MM（00:00–23:59）".into());
+    };
     let mut s = state.blocking_write();
     if s.time_reminders.iter().any(|r| r.time == t) {
         return Err("该时间提醒已存在".into());
@@ -82,6 +92,8 @@ pub fn get_settings(state: State<'_, SettingsState>) -> AppSettings {
 
 #[tauri::command]
 pub fn set_settings(app: AppHandle, state: State<'_, SettingsState>, settings: AppSettings) {
+    // 订阅源可能在本次变更中被增删/开关，清掉旧缓存避免继续返回过期列表
+    news::invalidate_news_cache();
     let cfg = state.clone();
     *cfg.blocking_write() = settings.clone();
     config::save_settings(&app, &settings);

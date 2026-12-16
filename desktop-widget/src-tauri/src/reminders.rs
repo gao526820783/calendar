@@ -53,26 +53,64 @@ fn future_codes(w: &WeatherData, hours: usize) -> Vec<i64> {
     w.hourly.iter().take(hours).map(|h| h.weather_code).collect()
 }
 
-pub fn evaluate(w: &WeatherData, settings: &AppSettings) -> Vec<String> {
+// 提醒种类显式建模：去重键不再依赖通知文案，文案改动不会影响「每天一次」的去重
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReminderKind {
+    Rain,
+    Snow,
+    Severe,
+    TempDrop,
+}
+
+impl ReminderKind {
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Rain => "rain",
+            Self::Snow => "snow",
+            Self::Severe => "severe",
+            Self::TempDrop => "temp_drop",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Reminder {
+    pub kind: ReminderKind,
+    pub message: String,
+}
+
+pub fn evaluate(w: &WeatherData, settings: &AppSettings) -> Vec<Reminder> {
     let mut msgs = Vec::new();
     let codes2h = future_codes(w, 2);
     let r = &settings.reminders;
 
     if r.rain && codes2h.iter().any(|&c| is_precip_code(c, false)) {
-        msgs.push("未来 2 小时有降水，记得带伞 ☔".into());
+        msgs.push(Reminder {
+            kind: ReminderKind::Rain,
+            message: "未来 2 小时有降水，记得带伞 ☔".into(),
+        });
     }
     if r.snow && codes2h.iter().any(|&c| is_precip_code(c, true)) {
-        msgs.push("未来 2 小时可能下雪，注意保暖 ❄️".into());
+        msgs.push(Reminder {
+            kind: ReminderKind::Snow,
+            message: "未来 2 小时可能下雪，注意保暖 ❄️".into(),
+        });
     }
     if r.severe && codes2h.iter().any(|&c| matches!(c, 95 | 96 | 99)) {
-        msgs.push("未来 2 小时有雷暴等恶劣天气，注意安全 ⛈️".into());
+        msgs.push(Reminder {
+            kind: ReminderKind::Severe,
+            message: "未来 2 小时有雷暴等恶劣天气，注意安全 ⛈️".into(),
+        });
     }
     // 降温：未来 6 小时温差下降超过阈值（默认 5°C）
     if r.temp_drop && w.hourly.len() >= 6 {
         let t0 = w.hourly[0].temperature;
         let t5 = w.hourly[5].temperature;
         if t0 - t5 >= 5.0 {
-            msgs.push(format!("未来 6 小时降温约 {:.0}°C，注意添衣 🧥", t0 - t5));
+            msgs.push(Reminder {
+                kind: ReminderKind::TempDrop,
+                message: format!("未来 6 小时降温约 {:.0}°C，注意添衣 🧥", t0 - t5),
+            });
         }
     }
     msgs
@@ -98,9 +136,9 @@ pub async fn run_loop(app: AppHandle, state: Arc<RwLock<ReminderState>>) {
         let mut st = state.write().await;
         st.last_weather = Some(w.clone());
         for m in msgs {
-            let kind = kind_of(&m);
+            let kind = m.kind.as_key();
             if !already_sent(&mut st, kind) {
-                send_notification(&app, &settings.city, &m);
+                send_notification(&app, &settings.city, &m.message);
                 mark_sent(&mut st, kind);
             }
         }
@@ -128,14 +166,6 @@ pub async fn run_loop(app: AppHandle, state: Arc<RwLock<ReminderState>>) {
         // 清理过期标记（非当天）
         st.preset_fired.retain(|k| k.ends_with(&day));
     }
-}
-
-fn kind_of(msg: &str) -> &'static str {
-    if msg.contains("雨") { "rain" }
-    else if msg.contains("雪") { "snow" }
-    else if msg.contains("雷暴") || msg.contains("恶劣") { "severe" }
-    else if msg.contains("降温") { "temp_drop" }
-    else { "other" }
 }
 
 fn preset_summary(w: &WeatherData) -> String {
@@ -196,4 +226,54 @@ fn send_notification(app: &AppHandle, title: &str, body: &str) {
     let _ = app.notification().builder().title(title).body(body).show();
     // 同时向前端发事件，便于界面联动（可选）
     let _ = app.emit("weather-reminder", body);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn weather_with_codes(codes: &[i64]) -> WeatherData {
+        WeatherData {
+            current: weather::CurrentWeather {
+                temperature: 20.0,
+                humidity: 50.0,
+                weather_code: 0,
+                wind_speed: 10.0,
+                wind_direction: 90.0,
+                is_day: true,
+            },
+            hourly: codes
+                .iter()
+                .map(|&c| weather::HourlyItem {
+                    time: "2026-12-16T12:00".into(),
+                    temperature: 20.0,
+                    weather_code: c,
+                    precipitation_probability: 0,
+                })
+                .collect(),
+            daily: Vec::new(),
+            updated_at: "12:00".into(),
+            city: "测试".into(),
+        }
+    }
+
+    // 降水提醒的 key 必须稳定为 rain，不再由文案里是否含「雨」字决定
+    #[test]
+    fn rain_uses_stable_key() {
+        let w = weather_with_codes(&[61, 61]);
+        let msgs = evaluate(&w, &AppSettings::default());
+        assert!(msgs.iter().any(|m| m.kind == ReminderKind::Rain));
+        assert!(msgs.iter().all(|m| m.kind.as_key() != "other"));
+    }
+
+    // 雷暴同时命中降水与恶劣天气时，两类去重键各自独立
+    #[test]
+    fn thunder_has_independent_severe_key() {
+        let w = weather_with_codes(&[95, 95]);
+        let mut settings = AppSettings::default();
+        settings.reminders.severe = true;
+        let msgs = evaluate(&w, &settings);
+        assert!(msgs.iter().any(|m| m.kind == ReminderKind::Rain));
+        assert!(msgs.iter().any(|m| m.kind == ReminderKind::Severe));
+    }
 }

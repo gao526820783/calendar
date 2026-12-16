@@ -15,7 +15,7 @@
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, Runtime,
+    AppHandle, Emitter, Manager, PhysicalPosition, Runtime, WebviewWindow,
 };
 
 pub fn build_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<TrayIcon<R>> {
@@ -82,11 +82,87 @@ pub fn build_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<TrayIcon<R>> 
     Ok(tray)
 }
 
+// ===== 窗口可见性保障 =====
+// 问题背景：窗口位置持久化在 window_pos.json（物理像素坐标）。当外接显示器被拔掉、
+// 分辨率/缩放变更、或多显示器主次调整后，恢复的坐标可能落在所有屏幕之外。
+// 此时 show() 会「成功」，但窗口在屏幕外，用户看到的就是：
+//   托盘有图标 → 桌面看不到窗口 → 右键「显示主窗口」仍然看不到。
+// 因此每次显示前都校验窗口矩形是否与某块显示器有足够交集，不在屏幕内就挪回主屏中央。
+
+// 判定给定的左上角坐标 + 当前窗口尺寸是否至少有一块面积落在某台显示器可见区域内。
+// 要求露出 80x40 像素，避免只露一条边框时用户仍以为「窗口不见了」。
+fn position_is_on_screen<R: Runtime>(app: &AppHandle<R>, win: &WebviewWindow<R>, x: i32, y: i32) -> bool {
+    let Ok(size) = win.outer_size() else { return true; };
+    let w = size.width as i32;
+    let h = size.height as i32;
+    app.available_monitors()
+        .map(|monitors| {
+            monitors.iter().any(|m| {
+                let mp = m.position();
+                let ms = m.size();
+                let ix = x.max(mp.x);
+                let iy = y.max(mp.y);
+                let ix2 = (x + w).min(mp.x + ms.width as i32);
+                let iy2 = (y + h).min(mp.y + ms.height as i32);
+                (ix2 - ix) >= 80 && (iy2 - iy) >= 40
+            })
+        })
+        .unwrap_or(true) // 拿不到显示器信息时不干预，避免误判把窗口挪走
+}
+
+// 把窗口移动到主显示器居中位置（屏幕外兜底）。
+fn center_on_primary<R: Runtime>(app: &AppHandle<R>, win: &WebviewWindow<R>) {
+    let size = win.outer_size().ok();
+    let primary = app.primary_monitor().ok().flatten();
+    if let (Some(size), Some(m)) = (size, primary) {
+        let mp = m.position();
+        let ms = m.size();
+        let x = mp.x + ((ms.width as i32 - size.width as i32) / 2).max(0);
+        let y = mp.y + ((ms.height as i32 - size.height as i32) / 2).max(0);
+        let _ = win.set_position(PhysicalPosition::new(x, y));
+    } else {
+        // 连主显示器信息都拿不到，退回配置里的默认左上角
+        let _ = win.set_position(PhysicalPosition::new(40, 40));
+    }
+}
+
+// 恢复上次保存的位置（仅在首次启动握手时调用一次）。位置不合法则忽略，保持默认位置。
+pub fn restore_and_show<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(win) = app.get_webview_window("main") {
+        if let Some(pos) = crate::config::load_window_pos(app) {
+            if position_is_on_screen(app, &win, pos.x, pos.y) {
+                let _ = win.set_position(PhysicalPosition::new(pos.x, pos.y));
+            }
+        }
+    }
+    show_main(app);
+}
+
+// 托盘左键 / 右键菜单 / 单实例聚焦 / 启动兜底，统一走这里。
 pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
     if let Some(win) = app.get_webview_window("main") {
+        // 先纠正可能落在屏幕外的位置，再显示，否则 show() 成功但用户看不到
+        if let Ok(pos) = win.outer_position() {
+            if !position_is_on_screen(app, &win, pos.x, pos.y) {
+                center_on_primary(app, &win);
+            }
+        }
+        let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
-        let _ = win.unminimize();
+    }
+}
+
+// 启动兜底：app-ready 事件可能在 IPC 就绪前发出而丢失，导致窗口永远停在 visible:false。
+// 若到点仍未可见则强制显示，杜绝「托盘有图标但桌面没窗口」。
+pub fn show_if_hidden<R: Runtime>(app: &AppHandle<R>) {
+    let still_hidden = app
+        .get_webview_window("main")
+        .and_then(|w| w.is_visible().ok())
+        .map(|visible| !visible)
+        .unwrap_or(false);
+    if still_hidden {
+        show_main(app);
     }
 }
 

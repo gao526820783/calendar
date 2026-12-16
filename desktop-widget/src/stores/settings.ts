@@ -1,4 +1,5 @@
 import { defineStore } from 'pinia';
+import { useNewsStore } from './news';
 
 // 本地配置结构，与 Rust 端 config.rs 保持一致。
 export interface ReminderFlags {
@@ -65,16 +66,21 @@ const DEFAULT_SETTINGS: AppSettings = {
     { time: '21:00', summary: false, on: true },
   ],
   rssFeeds: ['https://sspai.com/feed'],
+  // 与 Rust 端 config.rs::default_fixed_sources 保持一致（浏览器预览/降级路径下生效）
   fixedSources: [
     { name: '少数派', url: 'https://sspai.com/feed', on: true },
     { name: '36氪', url: 'https://36kr.com/feed', on: true },
-    { name: 'V2EX', url: 'https://www.v2ex.com/index.xml', on: true },
+    { name: '知乎', url: 'https://www.zhihu.com/rss', on: true },
+    { name: 'IT之家', url: 'https://ithome.com/rss/', on: true },
+    { name: '掘金', url: 'https://juejin.cn/rss', on: true },
+    { name: '华尔街日报', url: 'https://feeds.a.dj.com/rss/RSSWorldNews.xml', on: false },
+    { name: 'V2EX', url: 'https://www.v2ex.com/index.xml', on: false },
     { name: 'Hacker News', url: 'https://hnrss.org/frontpage', on: false },
   ],
   festivalSkinEnabled: true,
   showLunar: true,
   showWeekLabel: false,
-  colorScheme: 'auto',
+  colorScheme: 'blue',
 };
 
 export const useSettingsStore = defineStore('settings', {
@@ -119,14 +125,18 @@ export const useSettingsStore = defineStore('settings', {
         const clean = await invoke<string>('validate_rss', { url });
         this.settings.rssFeeds.push(clean);
         await this.save();
+        // set_settings 已清后端缓存，主动重拉让新源立即出现在新闻面板
+        await useNewsStore().fetch();
         return null;
       } catch (e) {
         return String(e);
       }
     },
-    removeRss(i: number) {
+    async removeRss(i: number) {
       this.settings.rssFeeds.splice(i, 1);
-      this.save();
+      // 先落盘（后端 set_settings 会清新闻缓存），再重拉，避免并发命中旧缓存
+      await this.save();
+      await useNewsStore().fetch();
     },
     // 新增一条时间提醒（后端校验格式/去重/上限）
     async addReminder(time: string): Promise<string | null> {
@@ -158,10 +168,11 @@ export const useSettingsStore = defineStore('settings', {
       if (r) r.time = time;
       this.save();
     },
-    toggleFixedSource(i: number) {
+    async toggleFixedSource(i: number) {
       const s = this.settings.fixedSources[i];
       if (s) s.on = !s.on;
-      this.save();
+      await this.save();
+      await useNewsStore().fetch();
     },
     toggleReminderFlag(key: 'rain' | 'snow' | 'tempDrop' | 'severe') {
       this.settings.reminders[key] = !this.settings.reminders[key];

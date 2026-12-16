@@ -10,6 +10,7 @@ mod tray;
 mod weather;
 
 use commands::SettingsState;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{Emitter, Listener, Manager};
 use tokio::sync::RwLock;
@@ -23,11 +24,8 @@ fn main() {
         ))
         // 单实例互斥：重复启动时只聚焦已开窗口，绝不新建窗口/托盘（基线红线：同一时刻只能跑一个实例）
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.show();
-                let _ = win.unminimize();
-                let _ = win.set_focus();
-            }
+            // 走统一显示逻辑（含屏幕外纠正），避免聚焦到屏幕外窗口仍「看不到」
+            tray::show_main(app);
         }))
         .setup(|app| {
             let handle = app.handle().clone();
@@ -39,17 +37,31 @@ fn main() {
             // 常驻托盘
             tray::build_tray(&handle)?;
 
-            // 防白屏握手：前端首帧渲染完成后 emit("app-ready")，这里才 show 窗口
+            // 防白屏握手：前端首帧渲染完成后 emit("app-ready")，这里才 show 窗口。
+            // 用 once 门闩保证只处理一次：事件若因任何原因重复触发，不会把用户已拖到
+            // 新位置的窗口又拽回旧坐标。
             let h = handle.clone();
-            handle.listen("app-ready", move |_event| {
-                if let Some(win) = h.get_webview_window("main") {
-                    // 恢复上次窗口位置（在 show() 之前设置，避免闪烁与配置坐标覆盖）
-                    if let Some(pos) = config::load_window_pos(&h) {
-                        let _ = win.set_position(tauri::PhysicalPosition::new(pos.x, pos.y));
-                    }
-                    let _ = win.show();
-                    let _ = win.set_focus();
+            let ready_done = Arc::new(AtomicBool::new(false));
+            let ready_flag = ready_done.clone();
+            let _ = handle.listen("app-ready", move |_event| {
+                if ready_flag.swap(true, Ordering::SeqCst) {
+                    return;
                 }
+                tray::restore_and_show(&h);
+            });
+
+            // 兜底：前端在模块加载早期 emit，事件可能早于 Rust listener / IPC 就绪而丢失，
+            // 窗口会永远停在 visible:false（托盘有图标但桌面没窗口）。1.5s 后仍未显示
+            // 则强制显示一次，彻底消除这个「有几率」出现的现象。
+            let h_boot = handle.clone();
+            let boot_flag = ready_done.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                // 握手已正常处理则不再插手（用户这段时间内主动隐藏到托盘属正常行为）
+                if boot_flag.load(Ordering::SeqCst) {
+                    return;
+                }
+                tray::show_if_hidden(&h_boot);
             });
 
             // 处理托盘「刷新天气」「设置」事件转发给前端
