@@ -13,6 +13,41 @@ export interface TimeReminder {
   time: string;   // "07:30"
   summary: boolean;
   on: boolean;
+  // 重复周期：daily / workday / weekly:1..7 / every:1..23
+  cycle: string;
+}
+
+// 周期选项：下拉框与列表展示共用同一份定义
+export const CYCLE_OPTIONS = [
+  { value: 'daily', label: '每天' },
+  { value: 'workday', label: '工作日（周一至周五）' },
+  { value: 'weekly:1', label: '每周一' },
+  { value: 'weekly:2', label: '每周二' },
+  { value: 'weekly:3', label: '每周三' },
+  { value: 'weekly:4', label: '每周四' },
+  { value: 'weekly:5', label: '每周五' },
+  { value: 'weekly:6', label: '每周六' },
+  { value: 'weekly:7', label: '每周日' },
+  { value: 'every:1', label: '每 1 小时' },
+  { value: 'every:2', label: '每 2 小时' },
+  { value: 'every:3', label: '每 3 小时' },
+  { value: 'every:4', label: '每 4 小时' },
+  { value: 'every:6', label: '每 6 小时' },
+  { value: 'every:8', label: '每 8 小时' },
+  { value: 'every:12', label: '每 12 小时' },
+] as const;
+
+export function cycleLabel(cycle?: string): string {
+  return CYCLE_OPTIONS.find((o) => o.value === cycle)?.label ?? '每天';
+}
+
+// 折叠明细里的紧凑标签，避免窄面板溢出
+export function cycleTag(cycle?: string): string {
+  if (cycle === 'daily') return '每天';
+  if (cycle === 'workday') return '工作日';
+  if (cycle?.startsWith('weekly:')) return cycleLabel(cycle);
+  if (cycle?.startsWith('every:')) return cycleLabel(cycle).replace('每 ', '').replace(' 小时', 'h');
+  return '每天';
 }
 
 export interface FixedSource {
@@ -62,8 +97,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   city: '南昌',
   reminders: { rain: true, snow: true, tempDrop: false, severe: false },
   timeReminders: [
-    { time: '07:30', summary: true, on: true },
-    { time: '21:00', summary: false, on: true },
+    { time: '07:30', summary: true, on: true, cycle: 'daily' },
+    { time: '21:00', summary: false, on: true, cycle: 'daily' },
   ],
   rssFeeds: ['https://sspai.com/feed'],
   // 与 Rust 端 config.rs::default_fixed_sources 保持一致（浏览器预览/降级路径下生效）
@@ -100,6 +135,11 @@ export const useSettingsStore = defineStore('settings', {
         const { invoke } = await import('@tauri-apps/api/core');
         const s = await invoke<AppSettings>('get_settings');
         this.settings = { ...DEFAULT_SETTINGS, ...s };
+        // 兼容旧配置：没有 cycle 字段的提醒按「每天」处理
+        this.settings.timeReminders = (this.settings.timeReminders ?? []).map((r) => ({
+          ...r,
+          cycle: r.cycle || 'daily',
+        }));
       } catch {
         this.settings = { ...DEFAULT_SETTINGS };
       } finally {
@@ -138,11 +178,11 @@ export const useSettingsStore = defineStore('settings', {
       await this.save();
       await useNewsStore().fetch();
     },
-    // 新增一条时间提醒（后端校验格式/去重/上限）
-    async addReminder(time: string): Promise<string | null> {
+    // 新增一条时间提醒（后端校验格式/周期/去重/上限）
+    async addReminder(time: string, cycle = 'daily'): Promise<string | null> {
       try {
         const { invoke } = await import('@tauri-apps/api/core');
-        const list = await invoke<TimeReminder[]>('add_time_reminder', { time });
+        const list = await invoke<TimeReminder[]>('add_time_reminder', { time, cycle });
         this.settings.timeReminders = list;
         return null;
       } catch (e) {
@@ -166,6 +206,11 @@ export const useSettingsStore = defineStore('settings', {
     setReminderTime(i: number, time: string) {
       const r = this.settings.timeReminders[i];
       if (r) r.time = time;
+      this.save();
+    },
+    setReminderCycle(i: number, cycle: string) {
+      const r = this.settings.timeReminders[i];
+      if (r) r.cycle = cycle;
       this.save();
     },
     async toggleFixedSource(i: number) {

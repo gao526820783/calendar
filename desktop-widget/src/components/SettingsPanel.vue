@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, onMounted, onBeforeUnmount } from 'vue';
-import { useSettingsStore, COLOR_SCHEMES, REMINDER_MAX, RSS_MAX } from '../stores/settings';
+import { useSettingsStore, COLOR_SCHEMES, CYCLE_OPTIONS, cycleTag, REMINDER_MAX, RSS_MAX } from '../stores/settings';
 import { useThemeStore } from '../stores/theme';
 
 const emit = defineEmits<{ (e: 'close'): void }>();
@@ -56,9 +56,10 @@ const showMore = ref(false);
 // ===== 预设时间提醒 =====
 const remErr = ref('');
 const newRemTime = ref('09:00');
+const newRemCycle = ref<string>('daily');
 async function addReminder() {
   remErr.value = '';
-  const err = await settings.addReminder(newRemTime.value);
+  const err = await settings.addReminder(newRemTime.value, newRemCycle.value);
   if (err) { remErr.value = cleanErr(err); return; }
 }
 function cleanErr(e: string): string {
@@ -126,6 +127,7 @@ function close(e: Event) {
       <div class="rem-list" v-if="showRemList && s.timeReminders.length">
         <div v-for="(r, i) in s.timeReminders" :key="i" class="rem-item">
           <input type="time" :value="r.time" @change="settings.setReminderTime(i, ($event.target as HTMLInputElement).value)" />
+          <span class="rem-cycle-tag">{{ cycleTag(r.cycle) }}</span>
           <span class="rem-label" @click="settings.toggleReminderSummary(i)">{{ r.summary ? '含详情' : '仅标题' }}</span>
           <div class="switch sm" :class="{ on: r.on }" @click="settings.toggleReminderEnabled(i)"></div>
           <span class="del" @click="settings.removeReminder(i)">✕</span>
@@ -177,10 +179,39 @@ function close(e: Event) {
           <span>新增定时提醒（最多 {{ REMINDER_MAX }} 条）</span>
         </div>
         <div class="rss-add-row">
-          <input type="time" class="sel rss-input" v-model="newRemTime" />
+          <input type="time" class="sel rss-input" v-model="newRemTime" aria-label="提醒时间" />
           <button class="mini-btn" :disabled="s.timeReminders.length >= REMINDER_MAX" @click="addReminder">添加</button>
         </div>
+        <div class="cycle-pick-row">
+          <span>重复周期</span>
+          <select class="sel" v-model="newRemCycle" aria-label="重复周期">
+            <option v-for="opt in CYCLE_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+          </select>
+        </div>
         <div v-if="remErr" class="field-err">{{ remErr }}</div>
+
+        <!-- 已添加提醒直接列在入口下方，可改时间/周期、开关、删除 -->
+        <div class="set-group-title rem-list-title">
+          <span>已添加的提醒（{{ s.timeReminders.length }}）</span>
+          <span class="rem-tip">✕ 删除</span>
+        </div>
+        <div v-if="s.timeReminders.length === 0" class="list-empty">暂无提醒时间</div>
+        <div v-else class="rem-list rem-list-inline">
+          <div v-for="(r, i) in s.timeReminders" :key="i" class="rem-item rem-item-card">
+            <div class="rem-card-line">
+              <input type="time" class="rem-time" :value="r.time" aria-label="提醒时间" @change="settings.setReminderTime(i, ($event.target as HTMLInputElement).value)" />
+              <select class="sel rem-cycle" :value="r.cycle || 'daily'" aria-label="重复周期" @change="settings.setReminderCycle(i, ($event.target as HTMLSelectElement).value)">
+                <option v-for="opt in CYCLE_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+              </select>
+              <span class="del" title="删除这条提醒" @click="settings.removeReminder(i)">✕</span>
+            </div>
+            <div class="rem-card-sub">
+              <span class="rem-label" @click="settings.toggleReminderSummary(i)">{{ r.summary ? '含天气详情' : '仅标题' }}</span>
+              <div class="switch sm" :class="{ on: r.on }" @click="settings.toggleReminderEnabled(i)"></div>
+              <span class="rem-state">{{ r.on ? '已启用' : '已停用' }}</span>
+            </div>
+          </div>
+        </div>
 
         <div class="set-group-title">固定新闻源</div>
         <div class="set-row" v-for="(src, i) in s.fixedSources" :key="src.name">
@@ -249,8 +280,9 @@ function close(e: Event) {
 }
 
 .set-group-title {
-  font-size: 11px; font-weight: 700; color: var(--text-muted);
-  letter-spacing: 0.4px; margin: 12px 0 2px;
+  /* 分组标题必须一眼可读：用主文字色（深色/夜间亮色都随主题），不再用弱化色 */
+  font-size: 12px; font-weight: 700; color: var(--text-primary);
+  letter-spacing: 0.3px; margin: 12px 0 4px;
   display: flex; justify-content: space-between; align-items: center;
 }
 
@@ -337,6 +369,30 @@ function close(e: Event) {
   border: 1px solid var(--glass-border-weak);
   white-space: nowrap;
 }
+.rem-cycle-tag { font-size: 10px; color: var(--text-secondary); white-space: nowrap; }
+
+/* 新增提醒时的周期选择 */
+.cycle-pick-row { display: flex; align-items: center; gap: 6px; padding: 0 0 4px; }
+.cycle-pick-row > span { font-size: 11px; color: var(--text-primary); flex: none; }
+.cycle-pick-row .sel { flex: 1; min-width: 0; padding: 5px 7px; font-size: 11px; }
+
+/* 已添加提醒列表：紧贴添加入口，时间/周期可直接改，右侧 ✕ 删除 */
+.rem-list-title { margin-bottom: 2px; }
+.rem-tip { font-size: 10px; font-weight: 500; color: var(--text-secondary); }
+.rem-list-inline {
+  padding: 5px 7px; margin-bottom: 4px;
+  border-radius: 10px;
+  background: var(--glass-tint-weak);
+  border: 1px solid var(--glass-border-weak);
+}
+.rem-item-card { display: block; padding: 6px 0; }
+.rem-item-card + .rem-item-card { border-top: 1px solid var(--divider); }
+.rem-card-line { display: flex; align-items: center; gap: 6px; }
+.rem-time { width: 92px; flex: none; }
+.rem-cycle { flex: 1; min-width: 0; padding: 4px 6px; font-size: 11px; }
+.rem-card-sub { display: flex; align-items: center; gap: 7px; padding-top: 5px; }
+.rem-state { font-size: 10px; color: var(--text-secondary); }
+
 .rss-add-row { display: flex; gap: 6px; margin: 6px 0; }
 .rss-add-row .rss-input { flex: 1; min-width: 0; }
 .mini-btn {

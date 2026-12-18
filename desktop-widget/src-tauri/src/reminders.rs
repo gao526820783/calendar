@@ -2,7 +2,8 @@
 // PRD 7.1/7.2：下雨/下雪/降温/恶劣天气 + 预设时间天气摘要。每种每天最多推送一次。
 #![allow(dead_code)]
 
-use crate::config::AppSettings;
+use crate::config::{AppSettings, ReminderCycle};
+use chrono::{Datelike, Timelike};
 use crate::weather::{self, WeatherData};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -39,6 +40,36 @@ fn already_sent(state: &mut ReminderState, kind: &str) -> bool {
 
 fn mark_sent(state: &mut ReminderState, kind: &str) {
     state.sent.insert(kind.to_string(), format!("{}|{}", kind, today()));
+}
+
+// 返回本轮触发的「周期槽位」；None 表示当前不是触发时刻。
+// daily/workday/weekly 的槽位恒为 0（每个周期最多一次）；
+// every:N 的槽位是距起始时间的第几个 N 小时，用于同一天内多次触发时分别去重。
+fn cycle_slot(
+    cycle: &ReminderCycle,
+    time: &str,
+    now_hm: &str,
+    minute_of_day: u32,
+    weekday: u32, // 1=周一 .. 7=周日
+) -> Option<u32> {
+    let mut parts = time.split(':');
+    let start_h: u32 = parts.next()?.parse().ok()?;
+    let start_m: u32 = parts.next()?.parse().ok()?;
+    let start = start_h * 60 + start_m;
+    match cycle {
+        ReminderCycle::Daily => (now_hm == time).then_some(0),
+        ReminderCycle::Workday => (weekday <= 5 && now_hm == time).then_some(0),
+        ReminderCycle::Weekly(w) => ((*w == weekday) && now_hm == time).then_some(0),
+        ReminderCycle::Every(n) => {
+            // 必须先判早于起始时间，否则无符号减法会溢出（如当前 08:00、起始 09:00）
+            if minute_of_day < start {
+                return None;
+            }
+            let step = (*n) * 60;
+            let elapsed = minute_of_day - start;
+            (elapsed % step == 0).then_some(elapsed / step)
+        }
+    }
 }
 
 fn is_precip_code(code: i64, snow: bool) -> bool {
@@ -144,27 +175,37 @@ pub async fn run_loop(app: AppHandle, state: Arc<RwLock<ReminderState>>) {
         }
         drop(st);
 
-        // 预设时间提醒（多条，各自每天最多一次）
-        let now_hm = chrono::Local::now().format("%H:%M").to_string();
+        // 预设时间提醒（多条，按各自周期触发并去重）
+        let now_dt = chrono::Local::now();
+        let now_hm = now_dt.format("%H:%M").to_string();
+        let minute_of_day = now_dt.hour() * 60 + now_dt.minute();
+        let weekday = now_dt.weekday().num_days_from_monday() + 1; // 1=周一 .. 7=周日
         let day = today();
-        // 收集本轮要触发的提醒（时间匹配 + 已启用）
-        let due: Vec<crate::config::TimeReminder> = settings
+        // 收集本轮要触发的提醒（周期匹配 + 已启用），同时带上周期槽位用于去重
+        let due: Vec<(crate::config::TimeReminder, u32)> = settings
             .time_reminders
             .iter()
-            .filter(|r| r.on && r.time == now_hm)
-            .cloned()
+            .filter_map(|r| {
+                if !r.on {
+                    return None;
+                }
+                let cycle = ReminderCycle::parse(&r.cycle)?;
+                let slot = cycle_slot(&cycle, &r.time, &now_hm, minute_of_day, weekday)?;
+                Some((r.clone(), slot))
+            })
             .collect();
         let mut st = state.write().await;
-        for r in due {
-            let key = format!("{}|{}", r.time, day);
+        for (r, slot) in due {
+            // key 含周期与槽位：不同周期可共存，每隔 N 小时的每一轮各自只推一次
+            let key = format!("{}|{}|{}|{}", r.time, r.cycle, day, slot);
             if !st.preset_fired.contains(&key) {
                 let body = if r.summary { preset_summary(&w) } else { preset_title(&w) };
                 send_notification(&app, &settings.city, &body);
                 st.preset_fired.insert(key);
             }
         }
-        // 清理过期标记（非当天）
-        st.preset_fired.retain(|k| k.ends_with(&day));
+        // 清理过期标记（非当天），key 第三段为日期
+        st.preset_fired.retain(|k| k.split('|').nth(2) == Some(day.as_str()));
     }
 }
 
@@ -275,5 +316,44 @@ mod tests {
         let msgs = evaluate(&w, &settings);
         assert!(msgs.iter().any(|m| m.kind == ReminderKind::Rain));
         assert!(msgs.iter().any(|m| m.kind == ReminderKind::Severe));
+    }
+
+    // 周期解析：每天 / 工作日 / 每周N / 每隔N小时 合法，越界与乱格式拒绝
+    #[test]
+    fn cycle_parse_accepts_supported_values() {
+        assert_eq!(ReminderCycle::parse("daily"), Some(ReminderCycle::Daily));
+        assert_eq!(ReminderCycle::parse("workday"), Some(ReminderCycle::Workday));
+        assert_eq!(ReminderCycle::parse("weekly:1"), Some(ReminderCycle::Weekly(1)));
+        assert_eq!(ReminderCycle::parse("weekly:7"), Some(ReminderCycle::Weekly(7)));
+        assert_eq!(ReminderCycle::parse("every:2"), Some(ReminderCycle::Every(2)));
+        assert_eq!(ReminderCycle::parse("weekly:8"), None);
+        assert_eq!(ReminderCycle::parse("every:0"), None);
+        assert_eq!(ReminderCycle::parse("every:24"), None);
+        assert_eq!(ReminderCycle::parse("每月"), None);
+    }
+
+    // 工作日与每周：周末不触发工作日提醒，每周三只在周三触发
+    #[test]
+    fn weekday_cycles_match_only_configured_days() {
+        let time = "09:00";
+        // 2026-12-16 是周三；2026-12-19 是周六（此处只按传入的 weekday 参数判定）
+        assert_eq!(cycle_slot(&ReminderCycle::Daily, time, "09:00", 540, 6), Some(0));
+        assert_eq!(cycle_slot(&ReminderCycle::Workday, time, "09:00", 540, 3), Some(0));
+        assert_eq!(cycle_slot(&ReminderCycle::Workday, time, "09:00", 540, 6), None);
+        assert_eq!(cycle_slot(&ReminderCycle::Weekly(3), time, "09:00", 540, 3), Some(0));
+        assert_eq!(cycle_slot(&ReminderCycle::Weekly(3), time, "09:00", 540, 4), None);
+        assert_eq!(cycle_slot(&ReminderCycle::Daily, time, "09:01", 541, 3), None);
+    }
+
+    // 每隔 N 小时：从起始时间算起，整点槽位触发，非整点不触发
+    #[test]
+    fn interval_cycle_fires_every_n_hours() {
+        let cycle = ReminderCycle::Every(2);
+        assert_eq!(cycle_slot(&cycle, "09:00", "09:00", 540, 3), Some(0));
+        assert_eq!(cycle_slot(&cycle, "09:00", "10:00", 600, 3), None);
+        assert_eq!(cycle_slot(&cycle, "09:00", "11:00", 660, 3), Some(1));
+        assert_eq!(cycle_slot(&cycle, "09:00", "13:00", 780, 3), Some(2));
+        assert_eq!(cycle_slot(&cycle, "09:00", "08:00", 480, 3), None);
+        assert_eq!(cycle_slot(&cycle, "09:30", "11:30", 690, 3), Some(1));
     }
 }

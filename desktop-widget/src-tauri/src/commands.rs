@@ -1,5 +1,5 @@
 // 后端命令：天气请求、新闻拉取、配置读写均在此暴露给前端。
-use crate::config::{self, AppSettings};
+use crate::config::{self, AppSettings, ReminderCycle};
 use crate::news::{self, NewsItem};
 use crate::weather::{self, WeatherData};
 use std::sync::Arc;
@@ -45,14 +45,19 @@ pub fn validate_rss(state: State<'_, SettingsState>, url: String) -> Result<Stri
     Ok(url)
 }
 
-// 新增一条预设时间提醒：校验时间格式、去重、上限。成功返回新列表（后端权威）。
+// 新增一条预设时间提醒：校验时间/周期格式、去重、上限。成功返回新列表（后端权威）。
 #[tauri::command]
 pub fn add_time_reminder(
     app: AppHandle,
     state: State<'_, SettingsState>,
     time: String,
+    cycle: String,
 ) -> Result<Vec<config::TimeReminder>, String> {
     let raw = time.trim();
+    let cycle = cycle.trim().to_string();
+    if ReminderCycle::parse(&cycle).is_none() {
+        return Err("重复周期无效".into());
+    }
     // HH:MM 格式 + 数值范围校验（00:00–23:59），并规范化为两位数
     let parsed = {
         let parts: Vec<&str> = raw.split(':').collect();
@@ -74,13 +79,19 @@ pub fn add_time_reminder(
         return Err("时间格式应为 HH:MM（00:00–23:59）".into());
     };
     let mut s = state.blocking_write();
-    if s.time_reminders.iter().any(|r| r.time == t) {
-        return Err("该时间提醒已存在".into());
+    // 同一时间 + 同一周期才算重复；不同周期（如每天 09:00 与每周一 09:00）可共存
+    if s.time_reminders.iter().any(|r| r.time == t && r.cycle == cycle) {
+        return Err("该时间和周期的提醒已存在".into());
     }
     if s.time_reminders.len() >= config::REMINDER_MAX {
         return Err(format!("最多添加 {} 条时间提醒", config::REMINDER_MAX));
     }
-    s.time_reminders.push(config::TimeReminder { time: t, summary: false, on: true });
+    s.time_reminders.push(config::TimeReminder {
+        time: t,
+        summary: false,
+        on: true,
+        cycle,
+    });
     config::save_settings(&app, &s);
     Ok(s.time_reminders.clone())
 }

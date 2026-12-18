@@ -25,6 +25,42 @@ pub struct TimeReminder {
     pub time: String,     // "07:30"
     pub summary: bool,    // 系统通知是否附带天气详情
     pub on: bool,         // 是否启用
+    // 重复周期（兼容旧配置：缺省即"每天"）
+    // daily / workday / weekly:1..7（周一=1）/ every:1..23（从 time 起每隔 N 小时）
+    #[serde(default = "default_cycle")]
+    pub cycle: String,
+}
+
+pub fn default_cycle() -> String {
+    "daily".into()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReminderCycle {
+    Daily,
+    Workday,
+    Weekly(u32), // 1=周一 .. 7=周日
+    Every(u32),  // 每隔 N 小时（1..=23）
+}
+
+impl ReminderCycle {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "daily" => Some(Self::Daily),
+            "workday" => Some(Self::Workday),
+            _ => {
+                if let Some(n) = s.strip_prefix("weekly:") {
+                    let n: u32 = n.parse().ok()?;
+                    (1..=7).contains(&n).then_some(Self::Weekly(n))
+                } else if let Some(n) = s.strip_prefix("every:") {
+                    let n: u32 = n.parse().ok()?;
+                    (1..=23).contains(&n).then_some(Self::Every(n))
+                } else {
+                    None
+                }
+            }
+        }
+    }
 }
 
 // 固定新闻源（内置，可逐个开关）
@@ -76,8 +112,8 @@ impl Default for AppSettings {
             city: "南昌".into(),
             reminders: ReminderFlags::default(),
             time_reminders: vec![
-                TimeReminder { time: "07:30".into(), summary: true, on: true },
-                TimeReminder { time: "21:00".into(), summary: false, on: true },
+                TimeReminder { time: "07:30".into(), summary: true, on: true, cycle: default_cycle() },
+                TimeReminder { time: "21:00".into(), summary: false, on: true, cycle: default_cycle() },
             ],
             rss_feeds: vec!["https://sspai.com/feed".into()],
             fixed_sources: default_fixed_sources(),
